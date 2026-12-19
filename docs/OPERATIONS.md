@@ -94,6 +94,13 @@ The next release doesn't; see below. v0.3.0's own settings are in its tag's docu
 published v0.3.0 images need the shared-allocation settings that these files no longer have, and their
 discovery runs from the gateway image. Use v0.3.0 images only with the files at that tag.
 
+This branch pins PymtHouse's Builder Core fork from git instead of the PyPI release, so images
+need `git` at build time. It adds four settings, all off by default
+([what they do](design-docs/livepeer.md#engine-credentials-callers-who-pay-and-the-engines-routes)):
+`GATEWAY_AUTH=engine`, `GATEWAY_ALLOCATION_MODE=per_actor`, `GATEWAY_ENGINE_ROUTES_PREFIX` and
+`GATEWAY_ENGINE_ROUTES_FALLBACK`. A catalog entry may name a `runner_version`. Jobs now record
+measured tokens as `input_tokens`, `output_tokens` and `cached_input_tokens`.
+
 Before upgrading:
 
 - **Routes and runners.** v0.3.0's runner contract v1 is gone

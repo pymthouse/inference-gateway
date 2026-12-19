@@ -42,4 +42,5 @@ Use a short task note for small edits.
 - [System One route](completed/system-one-route.md): decision models and per-SDK model lists; verified offchain on four backends, and paid on one.
 - [Upstream repin and publication](active/upstream-repin-publication.md): repin done; publishing the next release's four images is pending.
 - [Builder Core `releases/m4` repin and failure recovery](active/engine-recovery-repin.md): one allotted engine actor and answers read from `recovery`; run live, migrating the deployed gateway is pending.
+- [PymtHouse router migration](active/pymthouse-router-migration.md): engine credentials, callers who pay for themselves and the engine's routes under a prefix; built and tested with fakes, not yet deployed.
 - [Realtime sessions](completed/realtime.md): OpenAI Realtime over WebSocket, per-minute prices and a catalog file; phase 1 built and run live, later phases described.

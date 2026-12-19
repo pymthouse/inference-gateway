@@ -10,11 +10,16 @@ dependencies = [
     "uvicorn>=0.30,<1",
     "pydantic>=2.7,<3",
     "anyio>=4,<5",
-    # Builder Core v0.3.0rc3 from PyPI: the tag at releases/m4 c180610 (14 December 2026).
-    "livepeer-builder==0.3.0rc3",
+    # PymtHouse's Builder Core fork, which is v0.3.0rc3 with served tenants, token-priced payments,
+    # usage events and the engine's OpenAI routes. Its HTTP app is mounted beside the gateway's routes.
+    "livepeer-builder[server] @ git+https://github.com/pymthouse/livepeer-builder-core@134f2c8abff93290fc09a43d1e4036608481ddc2",
     # Uvicorn serves /v1/realtime with it.
     "websockets>=14,<17",
 ]
+
+[project.optional-dependencies]
+# The engine's PostgreSQL driver, for LPB_DATABASE_URL=postgresql+asyncpg://...
+postgres = ["asyncpg>=0.29,<1"]
 
 [project.urls]
 Homepage = "https://github.com/NE-Build-Track/inference-gateway"

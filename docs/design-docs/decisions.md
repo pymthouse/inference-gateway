@@ -212,6 +212,49 @@ and an embedded engine serves no REST. Make the amount part of the command's ref
 is answered from the engine's record and a changed amount finds the actor allotted; neither moves
 money twice. Refuse to start when the allotment fails, since every job would fail `not_provisioned`.
 
+## Callers who pay for themselves
+
+Decided 18 December 2026, for a gateway that stands in front of an engine whose callers already
+have allocations of their own. The decision above stays the default (`GATEWAY_ALLOCATION_MODE=shared`).
+With `per_actor` the revisit trigger it names has arrived: each caller's network spend is capped by
+the signer, through an allocation a control plane allots, and the gateway's ledger is not the bill.
+
+Admit such callers with the engine's own authenticators (`GATEWAY_AUTH=engine`) rather than verify
+tokens in the gateway. The engine already holds the verifier, its key source and its claims mapping,
+and a second verifier would be a second place for an audience or lifetime rule to drift. Carry the
+actor the engine made of the credential to the job untouched (`core/payer.py`), rather than rebuild
+it from an id. The engine copies an actor's attributes onto the job and its events, which is what
+the control plane bills from, and its policy reads the actor's permissions and kind; a rebuilt actor
+would lose the first and could widen the second. The gateway never allots in this mode: an engine
+hands a payer's key over once, so the party that provisions payers must be the one that allots.
+
+The registry cannot run beside this: it bills users it issued keys to, and its cost reader reads one
+actor. Refuse the combination at startup. Revisit if a deployment needs the gateway's retail prices
+for callers the engine admits.
+
+Report measured tokens under the names Builder Core's own meter uses (`input_tokens`,
+`output_tokens`), not OpenAI's. A job's usage goes out in the engine's job events as written, and
+readers of those events should not need to know which component measured a job. The gateway still
+reads the older names on jobs it reported before.
+
+## The engine's routes beside the gateway's
+
+Decided 18 December 2026. The embedded engine has a REST API of its own, which no gateway route
+replaces: jobs, costs, events, allocations, and OpenAI routes priced by the engine's token meter.
+Serve it from the same process under a prefix (`GATEWAY_ENGINE_ROUTES_PREFIX`) rather than run a
+second engine. Two engines would each need the payer's key, and a clearinghouse hands it to one.
+
+Show the engine's app its paths without the prefix, as a proxy that strips one would, and leave the
+prefix in `root_path`. The engine compares request paths with its own (its error format and its
+request limit depend on it), and builds links from `root_path`; a plain mount would pass the whole
+path and break the first.
+
+Keep the gateway's discovery filter and selection to the apps its routes name. With the engine's
+routes served, runners of other apps pass through unfiltered and jobs for them keep the engine's own
+selection, because their callers name the app themselves. An app is therefore served by the
+gateway's rules or by the engine's, never both: two offers of one model that must not mix need two
+app names. A route may also pin the `version` its app's runners advertise (`runner_version`).
+
 ## The live runner standard, removed
 
 Decided 17 December 2026 by the owner. The standard was adopted on 5 November before it was finished

@@ -9,7 +9,6 @@ from uuid import uuid4
 import anyio
 from livepeer_builder import (
     ActorApi,
-    ActorContext,
     EngineError,
     JobFailed,
     JobRequest,
@@ -20,20 +19,23 @@ from livepeer_builder import (
     ProviderUnavailable,
 )
 
+from inference_gateway.backends.accounting import UnavailableAccounting
+from inference_gateway.backends.actors import EngineActors
 from inference_gateway.backends.discovery import (
     declared_endpoints,
     from_approved,
     model_name,
     origin,
 )
+from inference_gateway.backends.job_usage import quantities
 from inference_gateway.backends.livepeer_accounting import LivepeerAccounting
 from inference_gateway.backends.livepeer_request import runner_payload
 from inference_gateway.backends.native_responses import ResponsesDecoder
 from inference_gateway.backends.native_responses import payload as responses_payload
 from inference_gateway.backends.openai_events import CompletionDecoder
-from inference_gateway.backends.recovery import job_error
 from inference_gateway.backends.sse import SSEDecoder
 from inference_gateway.config import LivepeerSettings, ModelRoute
+from inference_gateway.core.accounting import AccountingSource
 from inference_gateway.core.backend import (
     BackendConflict,
     BackendError,
@@ -68,12 +70,14 @@ class LivepeerBackend:
         self._streaming = streaming
         self._settings = settings
         self._routes = settings.routes
-        self._actor = ActorContext(
-            actor_id=settings.actor_id,
-            tenant_id=settings.tenant_id,
-            permissions=frozenset({"discover", "jobs.run", "jobs.read", "costs.read"}),
+        self._actors = EngineActors(settings)
+        # Costs are read as the actor that paid. With an actor for each caller there is no one
+        # reader, and whoever allots the callers reads their costs from the engine.
+        self.accounting: AccountingSource = (
+            LivepeerAccounting(engine, self._actors.shared)
+            if self._actors.shared is not None
+            else UnavailableAccounting()
         )
-        self.accounting = LivepeerAccounting(engine, self._actor)
         self._logger = logging.getLogger("inference_gateway.livepeer")
 
     @property
@@ -151,8 +155,9 @@ class LivepeerBackend:
             ),
             idle_timeout_s=self._settings.idle_timeout_seconds,
         )
+        actor = self._actors.paying(request.payer)
         try:
-            stream = await self._streaming.stream(self._actor, job_request)
+            stream = await self._streaming.stream(actor, job_request)
             self._logger.info(
                 json.dumps(
                     {
@@ -202,13 +207,7 @@ class LivepeerBackend:
                         try:
                             await asyncio.wait_for(
                                 self._engine.jobs.report_usage(
-                                    self._actor,
-                                    stream.job.id,
-                                    {
-                                        "prompt_tokens": finish.input_tokens,
-                                        "completion_tokens": finish.output_tokens,
-                                        "cached_prompt_tokens": finish.cached_input_tokens,
-                                    },
+                                    actor, stream.job.id, quantities(finish)
                                 ),
                                 timeout=5,
                             )
@@ -266,10 +265,12 @@ class LivepeerBackend:
                     }
                 )
             )
-            raise job_error(exc.job) from exc
-        except (NoCapacity, NotProvisioned, ProviderUnavailable) as exc:
-            raise BackendUnavailable("Livepeer generation unavailable") from exc
+            raise self._actors.job_error(exc.job) from exc
         except (OperationExists, OperationConflict) as exc:
             raise BackendConflict("Generation operation already dispatched") from exc
         except EngineError as exc:
+            if refusal := self._actors.refusal(exc):
+                raise refusal from exc
+            if isinstance(exc, NoCapacity | NotProvisioned | ProviderUnavailable):
+                raise BackendUnavailable("Livepeer generation unavailable") from exc
             raise BackendError("Livepeer engine failed") from exc

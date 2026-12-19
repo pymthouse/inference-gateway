@@ -1,6 +1,7 @@
 """Configuration values. Only the application composition root loads the environment."""
 
 import math
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import date
@@ -27,6 +28,13 @@ class Settings:
     # What GATEWAY_CATALOG_FILE says, when it is set.
     catalog_routes: tuple["ModelRoute", ...] = ()
     catalog_prices: tuple[Price, ...] = ()
+    # Who checks a caller's credential: the gateway's own keys, or the embedded engine's
+    # authenticators, whose actor then pays for the request when callers pay for themselves.
+    auth: Literal["gateway", "engine"] = "gateway"
+    # Where the embedded engine's own HTTP routes are served, beside the gateway's.
+    engine_routes_prefix: str | None = None
+    # Also answer, at the root, the engine's paths that the gateway doesn't define.
+    engine_routes_fallback: bool = False
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.timeout_seconds) or self.timeout_seconds <= 0:
@@ -39,7 +47,27 @@ class Settings:
             raise ValueError("Realtime session limits must be at least 1")
         if self.backend not in {"fake", "livepeer"}:
             raise ValueError("backend must be fake or livepeer")
+        if self.auth not in {"gateway", "engine"}:
+            raise ValueError("auth must be gateway or engine")
+        if self.auth == "engine" and (self.backend != "livepeer" or self.accounting_db):
+            # The registry bills the users it issued keys to; the engine's actors aren't among them.
+            raise ValueError("Engine authentication needs the livepeer backend and no registry")
+        if self.auth == "engine" and self.api_key:
+            raise ValueError("Engine authentication cannot also use a shared key")
+        prefix = self.engine_routes_prefix
+        if prefix is not None and (
+            self.backend != "livepeer" or not ENGINE_PREFIX.fullmatch(prefix)
+        ):
+            raise ValueError("Engine routes need the livepeer backend and a prefix such as /v2")
+        if self.engine_routes_fallback and prefix is None:
+            raise ValueError("The engine routes fallback needs an engine routes prefix")
 
+
+# A mount point: whole path segments, with nothing to escape. It can't begin like a path the
+# gateway or the engine serves, or a path under it would be read as the path itself.
+ENGINE_PREFIX = re.compile(
+    r"(?!/(v1|livez|readyz|healthz|docs|redoc|openapi\.json|mcp)(/|$))(/[A-Za-z0-9_.~-]+)+"
+)
 
 # Route settings that shape a translated request.
 TRANSLATION_ONLY = frozenset(
@@ -127,6 +155,8 @@ class ModelRoute(BaseModel):
     display_name: str | None = Field(default=None, min_length=1)
     description: str | None = Field(default=None, min_length=1)
     release_date: date | None = None
+    # Serve the model only from runners of the app that advertise this version.
+    runner_version: str | None = Field(default=None, min_length=1)
 
     @model_validator(mode="after")
     def coherent_capabilities(self) -> "ModelRoute":
@@ -148,12 +178,17 @@ class ModelRoute(BaseModel):
 
 class LivepeerSettings(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
+    # Who pays: one engine actor the gateway allots (`shared`), or each admitted caller from their
+    # own allocation, which whoever provisions callers allots (`per_actor`).
+    allocation: Literal["shared", "per_actor"] = "shared"
     # The engine tenant the gateway's actor belongs to: the id of the grant that pays for it.
     tenant_id: str = Field(default="default", min_length=1)
     # The one engine actor every job runs as; gateway users are attributed in the gateway's ledger.
     actor_id: str = Field(default="shared-application", min_length=1)
     # What the live composition root allots to that actor from the grant when it has no allocation.
     allotment_usd: Decimal | None = Field(default=None, ge=0, max_digits=18, decimal_places=6)
+    # The engine's own routes are served too, so apps outside the routes stay discoverable.
+    engine_routes: bool = False
     routes: tuple[ModelRoute, ...] = (
         ModelRoute(name="qwen3.8-27b", app="blueclaw/chat/qwen3.8-27b"),
     )
@@ -173,4 +208,14 @@ class LivepeerSettings(BaseModel):
                 raise ValueError("A model must have one route mode")
         if not self.routes or len({(r.name, r.app) for r in self.routes}) != len(self.routes):
             raise ValueError("Configure at least one route with unique model/app pairs")
+        for app in {r.app for r in self.routes}:
+            if len({r.runner_version for r in self.routes if r.app == app}) != 1:
+                raise ValueError("An app's routes must name one runner version")
+        if self.allocation == "per_actor" and self.allotment_usd is not None:
+            raise ValueError("An allotment is for the shared actor; per_actor has none")
         return self
+
+    @property
+    def runner_versions(self) -> dict[str, str]:
+        """The version each app's runners must advertise, for the apps that pin one."""
+        return {r.app: r.runner_version for r in self.routes if r.runner_version is not None}

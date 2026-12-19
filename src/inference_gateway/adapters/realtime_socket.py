@@ -22,9 +22,15 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from inference_gateway.adapters.ledger import SQLiteLedger
 from inference_gateway.adapters.ledger_writer import LedgerWriter
-from inference_gateway.core.accounting import Principal
-from inference_gateway.core.backend import BackendError, BackendUnavailable, QuotaExhausted
+from inference_gateway.core.admission import Caller
+from inference_gateway.core.backend import (
+    BackendError,
+    BackendUnavailable,
+    NotPermitted,
+    QuotaExhausted,
+)
 from inference_gateway.core.models import Finished
+from inference_gateway.core.payer import Payer
 from inference_gateway.core.realtime import (
     Dialect,
     Frame,
@@ -96,7 +102,7 @@ async def serve_realtime(
     socket: WebSocket,
     backend: RealtimeBackend | None,
     slots: SessionSlots,
-    principal: Principal | None,
+    caller: Caller,
     *,
     request_id: str,
     ledger: SQLiteLedger | None,
@@ -111,9 +117,10 @@ async def serve_realtime(
     """
     started = False
     try:
-        request = _request(socket, backend, request_id)
+        request = _request(socket, backend, request_id, caller.payer)
         assert backend is not None
-        with slots.hold(principal.user_id if principal else None):
+        principal = caller.principal
+        with slots.hold(caller.user_id):
             if ledger and writer and principal:
                 try:
                     await writer.write(
@@ -175,7 +182,7 @@ async def serve_realtime(
 
 
 def _request(
-    socket: WebSocket, backend: RealtimeBackend | None, request_id: str
+    socket: WebSocket, backend: RealtimeBackend | None, request_id: str, payer: Payer | None
 ) -> RealtimeRequest:
     query = socket.query_params
     for name, meaning in (("intent", "transcription sessions"), ("call_id", "joining a call")):
@@ -191,7 +198,7 @@ def _request(
         older, newer = "the beta Realtime API", "the current Realtime API"
         asked, other = (older, newer) if dialect == "beta" else (newer, older)
         raise Refused(f"This model doesn't speak {asked}. Use {other}.", 400)
-    return RealtimeRequest(request_id, model, dialect)
+    return RealtimeRequest(request_id, model, dialect, payer)
 
 
 def _denial(
@@ -206,7 +213,7 @@ def _denial(
             "Every realtime runner is busy or away. Try again shortly."
             if busy
             else exc.public_message
-            if isinstance(exc, QuotaExhausted)
+            if isinstance(exc, QuotaExhausted | NotPermitted)
             else "Realtime session could not start"
         )
         response = failure(message, exc.status_code, exc.error_code)

@@ -3,6 +3,8 @@
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
+from inference_gateway.core.payer import Payer
+
 # A client asks for `beta` with `OpenAI-Beta: realtime=v1`. The two name their events differently,
 # and a runner speaks one of them for a whole session.
 Dialect = Literal["current", "beta"]
@@ -14,6 +16,7 @@ class RealtimeRequest:
     request_id: str
     model: str
     dialect: Dialect
+    payer: Payer | None = None  # Who pays, when callers pay for themselves.
 
 
 class RealtimeSession(Protocol):

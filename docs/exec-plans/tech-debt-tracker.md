@@ -89,6 +89,14 @@ and allots it at startup; see the [plan](active/engine-recovery-repin.md). Open 
 - Two jobs with one request id created in the same instant are listed in no useful order, so
   accounting could read the older. A repeat arrives as a later HTTP request, so this needs a clock
   that doesn't advance.
+- Builder Core sends a job's delivered event from the job as stored when it sends, and a usage report
+  after that is never sent again. The gateway reports usage right after it completes the stream, so
+  an event can leave without token counts. The fix belongs in Core: owe the event after the report.
+- With `GATEWAY_ALLOCATION_MODE=per_actor` there is no registry, so no retail price, no reports and
+  no reconciliation; whoever allots the payers bills from the engine's events. Checked with fakes
+  only: no paid job has run per actor, and no realtime session.
+- Under `GATEWAY_ENGINE_ROUTES_PREFIX` the engine's MCP endpoint is not served, and a relative
+  redirect the engine's app issues would lack the prefix.
 - `backends/discovery.py` and `backends/native_selection.py` import `DiscoverySource` and `SelectionPolicy` from
   `livepeer_builder.protocols`, and `backends/realtime_livepeer.py` imports `SessionSocket` from
   `livepeer_builder.api`. The package root exports none of them.

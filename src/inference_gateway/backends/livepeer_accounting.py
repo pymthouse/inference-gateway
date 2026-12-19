@@ -5,6 +5,8 @@ from uuid import UUID
 
 from livepeer_builder import ActorApi, ActorContext, NotFound
 
+from inference_gateway.backends.job_usage import measured as measured_tokens
+from inference_gateway.backends.job_usage import quantities
 from inference_gateway.core.accounting import Observation, plain
 from inference_gateway.core.models import Finished
 
@@ -51,25 +53,8 @@ class LivepeerAccounting:
             assert job is not None
             # Usage reporting is idempotent by read-before-write; the engine owns its write guard.
             if usage and job.usage is None and job.state == "succeeded":
-                job = await self.engine.jobs.report_usage(
-                    self.actor,
-                    job.id,
-                    {
-                        "prompt_tokens": usage.input_tokens,
-                        "completion_tokens": usage.output_tokens,
-                        "cached_prompt_tokens": usage.cached_input_tokens,
-                    },
-                )
-            measured = None
-            if job.usage:
-                q = job.usage.quantities
-                if "prompt_tokens" in q and "completion_tokens" in q:
-                    measured = Finished(
-                        "stop",
-                        q["prompt_tokens"],
-                        q["completion_tokens"],
-                        q.get("cached_prompt_tokens", 0),
-                    )
+                job = await self.engine.jobs.report_usage(self.actor, job.id, quantities(usage))
+            measured = measured_tokens(job.usage.quantities) if job.usage else None
             cost = await self.engine.costs.for_job(self.actor, job.id)
             amount = (
                 plain(cost.fees.fee_usd)

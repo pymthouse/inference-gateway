@@ -97,7 +97,7 @@ async def forward(
                     try:
                         if observer.measured is not None:
                             await asyncio.wait_for(
-                                backend.report_usage(stream.job_id, observer.measured), 5
+                                backend.report_usage(request, stream.job_id, observer.measured), 5
                             )
                     except Exception:
                         logging.getLogger("inference_gateway").warning(

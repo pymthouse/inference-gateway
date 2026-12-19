@@ -15,6 +15,7 @@ from inference_gateway.adapters.alterations import (
 )
 from inference_gateway.adapters.runner_metadata import PROFILES
 from inference_gateway.core.native import NativeRequest, StreamUsage
+from inference_gateway.core.payer import Payer
 
 # The Anthropic SDK's `beta.messages` client adds exactly this to every call.
 ANTHROPIC_BETA_QUERY = b"beta=true"
@@ -84,6 +85,7 @@ def envelope(
     max_bytes: int = 8 * 1024 * 1024,
     alterations: Alterations = DEFAULTS,
     metered: bool = True,
+    payer: Payer | None = None,
 ) -> NativeRequest:
     endpoint = next((k for k, v in PROFILES.items() if v["path"] == path), None)
     if endpoint is None or len(body) > max_bytes:
@@ -136,5 +138,5 @@ def envelope(
     # Dropped: a job goes to the entry's own path, and `anthropic-beta`, which is forwarded, is what
     # names the features.
     return NativeRequest(
-        request_id, model, endpoint, path, b"", forwarded, body, streaming, stream_usage
+        request_id, model, endpoint, path, b"", forwarded, body, streaming, stream_usage, payer
     )

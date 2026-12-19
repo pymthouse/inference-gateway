@@ -94,6 +94,36 @@ runner's `orchestrator_url` only when the runner URL is on that orchestrator's o
 runner served from another host matches no origin. A validated route sends `chat_template_kwargs.enable_thinking=false`
 by default. Routes for other runners can omit that extension with `disable_thinking=false`.
 
+## Engine credentials, callers who pay, and the engine's routes
+
+Three settings let the gateway stand in front of an engine that other parties already use. Each
+works alone; a control plane that allots its own payers sets all three.
+
+- `GATEWAY_AUTH=engine` asks the engine's authenticators who a caller is, on every gateway route:
+  the same credentials the engine's own routes take (`LPB_AUTH`, or authenticators the host supplies
+  to `build_engine(settings, supply=...)`, which also takes `engine_settings` in place of `LPB_*`).
+  A missing or rejected credential is 401 with the
+  scheme's `WWW-Authenticate`. A credential that could not be checked, because the verifier's keys
+  were unreadable or the engine isn't running, is 503 and may be sent again. Anthropic clients'
+  `x-api-key` is shown to the engine as a Bearer credential. It excludes `GATEWAY_ACCOUNTING_DB` and
+  `GATEWAY_API_KEY`.
+- `GATEWAY_ALLOCATION_MODE=per_actor` runs each request as the actor the engine made of the
+  caller's credential, so the caller's allocation pays, the caller's permissions apply, and the
+  caller's attributes are on the job and its events. The gateway allots nobody. A caller the
+  engine's policy refuses gets 403; one with no allocation gets 429 `insufficient_quota`. It needs
+  `GATEWAY_AUTH=engine`. `shared`, the default, is the one actor described above.
+- `GATEWAY_ENGINE_ROUTES_PREFIX=/v2` serves the engine's own REST app under that prefix:
+  `/v2/v1/jobs`, `/v2/v1/chat/completions`, `/v2/readyz` and the rest, authenticated by the engine
+  and answered in the engine's formats. `GATEWAY_ENGINE_ROUTES_FALLBACK=true` also answers, at the
+  root, engine paths that the gateway doesn't define. A path both define, such as
+  `/v1/chat/completions`, is the gateway's at the root. The engine's `LPB_HTTP_*` listener settings
+  and `LPB_MCP` configure nothing here: the gateway is the listener.
+
+With the engine's routes served, discovery keeps the runners of apps outside the gateway's routes,
+unfiltered, and jobs for those apps keep the engine's selection. The allowlist, the model identity
+rule and `runner_version` apply to the routes' apps only
+([decision](decisions.md#the-engines-routes-beside-the-gateways)).
+
 ## Realtime routes
 
 A route with `"mode":"realtime"` holds [live sessions](../product-specs/realtime.md) instead of sending jobs. It

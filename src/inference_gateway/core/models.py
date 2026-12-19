@@ -1,6 +1,8 @@
 from dataclasses import dataclass
 from typing import Literal
 
+from inference_gateway.core.payer import Payer
+
 type JSON = None | bool | int | float | str | list[JSON] | dict[str, JSON]
 
 
@@ -124,6 +126,7 @@ class Generate:
     audio_format: Literal["wav", "pcm16"] = "wav"
     audio_voice: str = "alloy"
     output_text: bool = True
+    payer: Payer | None = None  # Who pays, when callers pay for themselves.
 
 
 @dataclass(frozen=True)

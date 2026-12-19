@@ -132,9 +132,9 @@ async def test_livepeer_sdk_text(protocol, streaming):
     assert sent.payload["stream_options"] == {"include_usage": True}
     assert sent.payload["chat_template_kwargs"] == {"enable_thinking": False}
     assert engine.jobs.usage_reports[0][1] == {
-        "prompt_tokens": 7,
-        "completion_tokens": 3,
-        "cached_prompt_tokens": 0,
+        "input_tokens": 7,
+        "output_tokens": 3,
+        "cached_input_tokens": 0,
     }
     job = (await engine.jobs.list_jobs(actor))[0]
     assert job.state == "succeeded"
@@ -377,9 +377,9 @@ async def test_real_engine_records_completion_or_abandonment(disconnect):
         assert job.attempts[-1].allocation_id == "alloc_1"
         if not disconnect:
             assert job.usage.quantities == {
-                "prompt_tokens": 7,
-                "completion_tokens": 3,
-                "cached_prompt_tokens": 0,
+                "input_tokens": 7,
+                "output_tokens": 3,
+                "cached_input_tokens": 0,
             }
         assert transport.streams[0].closed
         assert engine.health().running_jobs == 0

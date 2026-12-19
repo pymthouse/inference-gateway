@@ -170,8 +170,8 @@ async def test_sdk_round_trip_forwards_bytes_and_charges_input_only(tmp_path):
     assert sent["model"] == "clef" and sent["state"] == "The parcel arrived damaged."
     # Client and credential headers stay at the gateway.
     assert not {k for k, _ in request.headers} & {"authorization", "x-typesafe-sdk"}
-    assert engine.jobs.usage_reports[0][1]["prompt_tokens"] == 160
-    assert engine.jobs.usage_reports[0][1]["completion_tokens"] == 0
+    assert engine.jobs.usage_reports[0][1]["input_tokens"] == 160
+    assert engine.jobs.usage_reports[0][1]["output_tokens"] == 0
     row = ledger.rows(ledger.authenticate(secret), 0, time.time() + 1)[0]
     assert (row["input_tokens"], row["output_tokens"]) == (160, 0)
     assert row["retail_amount"] == "0.000160000"  # Input rate only.
@@ -610,8 +610,8 @@ async def test_real_engine_selects_pays_and_records_a_decision():
         assert job.state == "succeeded"
         assert len(job.attempts) == 1 and job.attempts[0].payment_sent
         # Core keeps a zero count rather than treating it as missing usage.
-        assert job.usage.quantities["prompt_tokens"] == 160
-        assert job.usage.quantities["completion_tokens"] == 0
+        assert job.usage.quantities["input_tokens"] == 160
+        assert job.usage.quantities["output_tokens"] == 0
 
 
 # -- Envelope and usage units ---------------------------------------------------------------------

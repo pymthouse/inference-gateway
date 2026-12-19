@@ -55,6 +55,13 @@ class QuotaExhausted(BackendError):
     public_message = "Generation allowance exhausted"
 
 
+class NotPermitted(BackendError):
+    """The caller who pays for generation is not allowed to run it."""
+
+    status_code = 403
+    public_message = "Not permitted to run inference"
+
+
 class BackendConflict(BackendError):
     status_code = 409
     public_message = "Generation operation already dispatched"

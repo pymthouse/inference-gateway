@@ -37,6 +37,15 @@ def test_adapters_cannot_select_backend_or_import_composition_root():
                 }
 
 
+def test_routes_ask_the_admission_port_and_read_no_credential_themselves():
+    """One rule decides who may call, for every route: `core/admission.py`'s port."""
+    source = (ROOT / "src/inference_gateway/app.py").read_text()
+    assert source.count("admission.admit(") == 3  # generation, the model list, realtime
+    # It may name where a protocol carries its key; it may not read the key or compare it.
+    for own_check in ("hmac", ".authenticate(", "removeprefix(", 'get("x-api-key"', ".encode()"):
+        assert own_check not in source, f"app.py checks a credential itself: {own_check}"
+
+
 def test_importing_core_does_not_import_framework_or_adapters():
     subprocess.run(
         [

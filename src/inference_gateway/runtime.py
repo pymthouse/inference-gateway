@@ -4,32 +4,37 @@ import json
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Literal, cast
 
 import anyio
 from livepeer_builder import (
-    ActorApi,
     ActorContext,
     AllotRequest,
     AlreadyAllotted,
     BuilderEngine,
     ClearinghouseApi,
+    EngineApi,
     EngineError,
     EngineParts,
     EngineSettings,
+    EngineSupply,
     JobRequest,
     JobStreamApi,
     Money,
 )
+from livepeer_builder.http import create_app as engine_http_app
+from starlette.types import ASGIApp
 
 from inference_gateway.adapters.alterations import Alterations
 from inference_gateway.backends.discovery import (
     FilteredDiscovery,
     ModelSelection,
     ProtocolSelection,
+    ScopedSelection,
     origin,
 )
+from inference_gateway.backends.engine_admission import EngineAdmission
 from inference_gateway.backends.livepeer import LivepeerBackend
 from inference_gateway.backends.native_livepeer import LivepeerNativeBackend
 from inference_gateway.backends.native_selection import NativeEligibility, NativeSelection
@@ -42,16 +47,22 @@ from inference_gateway.config import (
     RealtimeOptions,
     Settings,
 )
+from inference_gateway.core.admission import Admission
 from inference_gateway.core.models import Finished
 
 ALLOW_UNAUTHENTICATED = "GATEWAY_ALLOW_UNAUTHENTICATED"
 UNAUTHENTICATED_REFUSED = (
     "GATEWAY_BACKEND=livepeer pays for every request, so it needs authentication: set "
-    "GATEWAY_ACCOUNTING_DB for issued keys or GATEWAY_API_KEY for one shared key. For local use "
-    f"only, {ALLOW_UNAUTHENTICATED}=true starts without any"
+    "GATEWAY_ACCOUNTING_DB for issued keys, GATEWAY_API_KEY for one shared key, or "
+    "GATEWAY_AUTH=engine for the engine's own credentials. For local use only, "
+    f"{ALLOW_UNAUTHENTICATED}=true starts without any"
+)
+PER_ACTOR_NEEDS_ENGINE_AUTH = (
+    "GATEWAY_ALLOCATION_MODE=per_actor pays for each request from its caller's allocation, so the "
+    "engine must say who the caller is: set GATEWAY_AUTH=engine"
 )
 
-EngineFactory = Callable[[LivepeerSettings], Awaitable[ActorApi]]
+EngineFactory = Callable[[LivepeerSettings], Awaitable[EngineApi]]
 # The in-process tenant admin that divides the grant; never the actor that runs jobs.
 ALLOTTER_ID = "gateway-allotter"
 ALLOTMENT_REQUIRED = "Livepeer requires GATEWAY_ALLOTMENT_USD for the gateway actor's allocation"
@@ -71,11 +82,22 @@ def _count(values: Mapping[str, str], name: str, default: int) -> int:
     return int(given) if given else default
 
 
+def _choice(values: Mapping[str, str], name: str, choices: tuple[str, ...]) -> str:
+    """One of the named values, the first when unset."""
+    given = values.get(name, "").strip() or choices[0]
+    if given not in choices:
+        raise ValueError(f"{name} must be one of: {', '.join(choices)}")
+    return given
+
+
 def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     values = os.environ if env is None else env
     backend = values.get("GATEWAY_BACKEND", "fake")
     allowed = _flag(values, ALLOW_UNAUTHENTICATED, default=False)
-    authenticated = values.get("GATEWAY_ACCOUNTING_DB") or values.get("GATEWAY_API_KEY")
+    auth = _choice(values, "GATEWAY_AUTH", ("gateway", "engine"))
+    authenticated = (
+        values.get("GATEWAY_ACCOUNTING_DB") or values.get("GATEWAY_API_KEY") or auth == "engine"
+    )
     if backend == "livepeer" and not authenticated and not allowed:
         raise ValueError(UNAUTHENTICATED_REFUSED)
     path = values.get("GATEWAY_CATALOG_FILE", "").strip()
@@ -95,6 +117,9 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
             add_stream_usage=_flag(values, "GATEWAY_ADD_STREAM_USAGE", default=True),
             force_store_false=_flag(values, "GATEWAY_FORCE_STORE_FALSE", default=True),
         ),
+        auth=cast(Literal["gateway", "engine"], auth),
+        engine_routes_prefix=values.get("GATEWAY_ENGINE_ROUTES_PREFIX", "").strip() or None,
+        engine_routes_fallback=_flag(values, "GATEWAY_ENGINE_ROUTES_FALLBACK", default=False),
     )
 
 
@@ -102,6 +127,9 @@ def load_livepeer_settings(
     config: Settings, env: Mapping[str, str] | None = None
 ) -> LivepeerSettings:
     values = os.environ if env is None else env
+    allocation = _choice(values, "GATEWAY_ALLOCATION_MODE", ("shared", "per_actor"))
+    if allocation == "per_actor" and config.auth != "engine":
+        raise ValueError(PER_ACTOR_NEEDS_ENGINE_AUTH)
     try:
         raw_routes = values.get("GATEWAY_MODEL_ROUTES")
         routes = config.catalog_routes or (
@@ -117,6 +145,8 @@ def load_livepeer_settings(
         )
         options: dict[str, object] = {
             "routes": routes,
+            "allocation": allocation,
+            "engine_routes": config.engine_routes_prefix is not None,
             "timeout_seconds": config.timeout_seconds,
             "realtime_max_sessions": config.realtime_max_sessions,
             "approved_orchestrators": tuple(
@@ -145,7 +175,8 @@ def load_livepeer_settings(
         return settings
     except (ValueError, TypeError):
         raise ValueError(
-            "Invalid gateway Livepeer configuration; check model routes, limits and allotment. "
+            "Invalid gateway Livepeer configuration; check model routes, limits and allotment "
+            "(GATEWAY_ALLOTMENT_USD is for GATEWAY_ALLOCATION_MODE=shared only). "
             "disable_thinking, capabilities, upstream_api, reasoning_efforts and input_media need "
             'a route with "mode":"validated"'
         ) from None
@@ -190,7 +221,19 @@ async def allot_actor(engine: ClearinghouseApi, settings: LivepeerSettings) -> N
         ) from None
 
 
-async def build_engine(settings: LivepeerSettings) -> ActorApi:
+async def build_engine(
+    settings: LivepeerSettings,
+    *,
+    supply: EngineSupply | None = None,
+    engine_settings: EngineSettings | None = None,
+) -> BuilderEngine:
+    """The embedded engine, with the gateway's discovery and selection rules.
+
+    A host that embeds the gateway may give what it has already resolved. `supply` holds engine
+    parts, such as the authenticators that check its callers' credentials (Builder Core's
+    docs/design-docs/extending-the-engine.md). `engine_settings` replaces the engine's settings
+    from the environment (`LPB_*`), and is held to the same requirements.
+    """
     if any(route.mode == "native" for route in settings.routes):
         required_fields = {"raw_body", "content_type", "headers", "return_http_errors"}
         if not required_fields <= JobRequest.model_fields.keys() or not hasattr(
@@ -200,10 +243,11 @@ async def build_engine(settings: LivepeerSettings) -> ActorApi:
                 "Installed Builder Core lacks the native HTTP contract; "
                 "restore this gateway's locked dependencies with uv sync --locked"
             )
-    if settings.allotment_usd is None:
+    shared = settings.allocation == "shared"
+    if shared and settings.allotment_usd is None:
         raise ValueError(ALLOTMENT_REQUIRED)
     try:
-        engine_settings = EngineSettings.from_env()
+        engine_settings = engine_settings or EngineSettings.from_env()
         if (
             ":memory:" in engine_settings.database_url
             or "mode=memory" in engine_settings.database_url
@@ -250,40 +294,72 @@ async def build_engine(settings: LivepeerSettings) -> ActorApi:
                 f"LPB_SESSION_MAX_DURATION_S must be at least {needed}: the longest "
                 f"max_session_seconds of a realtime route, and {GRACE_SECONDS} more"
             )
-        # Every session is this one actor's, and Core allows an actor two unless told otherwise.
+        # With one shared actor every session is that actor's, and Core allows an actor two unless
+        # told otherwise. Callers who pay for themselves keep the engine's own limit for an actor.
         most = settings.realtime_max_sessions
+        limits = ("max_sessions", "max_sessions_per_actor") if shared else ("max_sessions",)
         engine_settings = engine_settings.model_copy(
-            update={
-                name: max(getattr(engine_settings, name), most)
-                for name in ("max_sessions", "max_sessions_per_actor")
-            }
+            update={name: max(getattr(engine_settings, name), most) for name in limits}
         )
+
+    apps = frozenset(route.app for route in settings.routes)
 
     def decorate(parts: EngineParts) -> EngineParts:
         return replace(
             parts,
-            selection=ProtocolSelection(
-                ModelSelection(parts.selection),
-                NativeSelection(
-                    parts.selection, NativeEligibility(settings.approved_orchestrators)
+            selection=ScopedSelection(
+                apps,
+                ProtocolSelection(
+                    ModelSelection(parts.selection),
+                    NativeSelection(
+                        parts.selection, NativeEligibility(settings.approved_orchestrators)
+                    ),
+                    parts.selection,
                 ),
                 parts.selection,
             ),
             discovery_source=FilteredDiscovery(
                 parts.discovery_source,
-                frozenset(route.app for route in settings.routes),
+                apps,
                 settings.approved_orchestrators,
+                versions=settings.runner_versions,
+                # The engine's own routes take any app their caller names.
+                others="keep" if settings.engine_routes else "drop",
             ),
         )
 
-    engine = await BuilderEngine.create(engine_settings, decorate=decorate)
-    try:
-        await allot_actor(engine, settings)
-    except BaseException:
-        with anyio.CancelScope(shield=True):
-            await engine.stop()
-        raise
+    engine = await BuilderEngine.create(engine_settings, supply=supply, decorate=decorate)
+    if shared:
+        # Callers who pay for themselves are allotted by whoever provisions them, never here.
+        try:
+            await allot_actor(engine, settings)
+        except BaseException:
+            with anyio.CancelScope(shield=True):
+                await engine.stop()
+            raise
     return engine
+
+
+def engine_admission(engine: EngineApi) -> Admission:
+    """Admission by the engine's own authenticators, for GATEWAY_AUTH=engine."""
+    return EngineAdmission(engine)
+
+
+def engine_routes(engine: EngineApi) -> ASGIApp:
+    """The engine's own HTTP app over the engine the gateway owns, for the routes' prefix.
+
+    The gateway is the listener and starts and stops the engine, so this app does neither, and the
+    engine's listener settings (`LPB_HTTP_*`) configure nothing.
+    """
+    return engine_http_app(engine, manage_lifecycle=False)
+
+
+@dataclass(frozen=True)
+class Live:
+    """The running engine as the application uses it."""
+
+    backend: LivepeerBackend
+    engine: EngineApi
 
 
 @asynccontextmanager
@@ -292,7 +368,7 @@ async def livepeer_backend(
     factory: EngineFactory,
     usage_recorder: Callable[[str, Finished], None] | None = None,
     job_recorder: Callable[[str, str], None] | None = None,
-) -> AsyncIterator[LivepeerBackend]:
+) -> AsyncIterator[Live]:
     engine = await factory(settings)
     try:
         backend = LivepeerBackend(
@@ -304,7 +380,7 @@ async def livepeer_backend(
             realtime_backend=LivepeerRealtimeBackend(engine, settings),
         )
         await engine.start()
-        yield backend
+        yield Live(backend, engine)
     finally:
         with anyio.CancelScope(shield=True):
             await engine.stop()

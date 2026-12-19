@@ -71,7 +71,7 @@ async def test_wholesale_adapter_preserves_pending_recovers_usage_and_classifies
     source = LivepeerAccounting(engine, actor)
     observed = await source.observe("req_a", None, None, time.time())
     assert observed.job_id == jobs[0] and observed.amount is None and observed.status == "pending"
-    assert engine.jobs.usage_reports[0][1]["cached_prompt_tokens"] == 8
+    assert engine.jobs.usage_reports[0][1]["cached_input_tokens"] == 8
     job = (await engine.jobs.list_jobs(actor))[0]
     engine.costs.costs[job.id] = JobCost(
         job_id=job.id,

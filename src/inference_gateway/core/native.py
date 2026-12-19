@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Literal, Protocol
 
 from inference_gateway.core.models import Finished
+from inference_gateway.core.payer import Payer
 
 # What a streamed chat's answer holds: usage the client asked for, usage only the gateway asked for,
 # or none. Every other answer carries usage in its own format.
@@ -22,6 +23,7 @@ class NativeRequest:
     body: bytes
     streaming: bool
     stream_usage: StreamUsage = "deliver"
+    payer: Payer | None = None  # Who pays, when callers pay for themselves.
 
 
 class NativeStream(Protocol):
@@ -58,7 +60,9 @@ class NativeBackend(Protocol):
         """Models with eligible supply right now for every one of these endpoints."""
         ...
 
-    async def report_usage(self, job_id: str, usage: Finished) -> None: ...
+    async def report_usage(self, request: NativeRequest, job_id: str, usage: Finished) -> None:
+        """Record what the request's job measured, as whoever paid for it."""
+        ...
 
     async def open(self, request: NativeRequest) -> NativeStream:
         """Admit before payment; forward original bytes without generation translation."""

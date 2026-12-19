@@ -1,7 +1,6 @@
 """Application composition root. Own configuration and backend selection here."""
 
 import asyncio
-import hmac
 import json
 import logging
 import time
@@ -18,7 +17,15 @@ from pydantic import ValidationError
 
 from inference_gateway.accounting import MeteredBackend, reconciliation_loop
 from inference_gateway.adapters import response_api
+from inference_gateway.adapters.admission import (
+    OpenAdmission,
+    RegistryAdmission,
+    SharedKeyAdmission,
+    UnavailableAdmission,
+    presented,
+)
 from inference_gateway.adapters.alterations import RefusedRequest, refuse_stored_state
+from inference_gateway.adapters.engine_routes import EngineRoutes
 from inference_gateway.adapters.http_stream import ManagedStreamingResponse
 from inference_gateway.adapters.ledger import SQLiteLedger
 from inference_gateway.adapters.ledger_writer import LedgerWriter
@@ -49,6 +56,7 @@ from inference_gateway.backends.livepeer import LivepeerBackend
 from inference_gateway.catalog import CatalogError
 from inference_gateway.config import LivepeerSettings, ModelRoute, Settings
 from inference_gateway.core.accounting import AccountingSource
+from inference_gateway.core.admission import Admission, NotAdmitted
 from inference_gateway.core.backend import Backend, BackendError
 from inference_gateway.core.models import Event
 from inference_gateway.core.native import NativeBackend
@@ -57,6 +65,8 @@ from inference_gateway.core.service import GenerationService
 from inference_gateway.runtime import (
     EngineFactory,
     build_engine,
+    engine_admission,
+    engine_routes,
     livepeer_backend,
     load_livepeer_settings,
     load_settings,
@@ -141,6 +151,17 @@ def failure(
     )
 
 
+def not_admitted(protocol: Protocol, refused: NotAdmitted, request_id: str) -> JSONResponse:
+    """A refusal as the caller's protocol words it, with the scheme's challenge when it has one."""
+    response = failure(protocol, refused.message, refused.status, request_id)
+    if refused.challenge:
+        response.headers["WWW-Authenticate"] = refused.challenge
+    if refused.status == 503:
+        # Nothing was learned about the credential, so the caller may try it again.
+        del response.headers["x-should-retry"]
+    return response
+
+
 def model_listing(name: str, routes: tuple[ModelRoute, ...]) -> Listing:
     """Several routes can serve one model; each field takes the first value configured."""
     named = [r for r in routes if r.name == name]
@@ -187,6 +208,19 @@ def create_app(
         FakeRealtimeBackend() if backend is None and not owns_engine else None
     )
     slots = SessionSlots(config.realtime_sessions_per_user, config.realtime_max_sessions)
+    # One rule for every route. The engine's rule exists only while the engine runs.
+    admission: Admission = (
+        UnavailableAdmission()
+        if config.auth == "engine"
+        else RegistryAdmission(ledger)
+        if ledger
+        else SharedKeyAdmission(config.api_key)
+        if config.api_key is not None
+        else OpenAdmission()
+    )
+    engine_slot = EngineRoutes() if config.engine_routes_prefix is not None else None
+    if (config.auth == "engine" or engine_slot) and not owns_engine:
+        raise ValueError("Engine authentication and engine routes need the gateway's own engine")
     selected_backend = backend if backend is not None else FakeBackend()
 
     def compose(selected: Backend) -> GenerationService:
@@ -214,7 +248,7 @@ def create_app(
 
     @asynccontextmanager
     async def resources(app: FastAPI) -> AsyncIterator[None]:
-        nonlocal service, ready, source, catalog, native, realtime, routes
+        nonlocal service, ready, source, catalog, native, realtime, routes, admission
         if ledger:
             ledger.use_prices(config.catalog_prices)
             priced = {(p["model"], p["unit"]) for p in ledger.prices() if p["active"]}
@@ -248,7 +282,8 @@ def create_app(
                 engine_factory or build_engine,
                 partial(writer.send, ledger.record_usage) if ledger and writer else None,
                 partial(writer.send, ledger.bind_job) if ledger and writer else None,
-            ) as live:
+            ) as running:
+                live = running.backend
                 service = compose(live)
                 native = live.native_backend
                 realtime = live.realtime_backend
@@ -256,6 +291,10 @@ def create_app(
                 ready = live.ready
                 catalog = live.validated_models
                 routes = live.routes
+                if config.auth == "engine":
+                    admission = engine_admission(running.engine)
+                if engine_slot:
+                    engine_slot.app = engine_routes(running.engine)
                 try:
                     async with accounting_worker():
                         yield
@@ -266,6 +305,10 @@ def create_app(
                     ready = service_ready
                     catalog = tuple
                     routes = ()
+                    if config.auth == "engine":
+                        admission = UnavailableAdmission()
+                    if engine_slot:
+                        engine_slot.app = None
         else:
             async with accounting_worker():
                 yield
@@ -307,20 +350,12 @@ def create_app(
         request_id = "req_" + uuid4().hex
         started = time.monotonic()
         headers = {"x-request-id": request_id, "request-id": request_id}
-        key = (
-            request.headers.get("authorization", "").removeprefix("Bearer ")
-            if protocol == "openai"
-            else request.headers.get("x-api-key", "")
-        )
-        principal = ledger.authenticate(key) if ledger else None
-        if ledger and principal is None:
-            return failure(protocol, "Invalid API key", 401, request_id)
-        if principal and not principal.permits("inference"):
-            return failure(protocol, "Insufficient inference permission", 403, request_id)
-        if config.api_key is not None and not hmac.compare_digest(
-            key.encode(), config.api_key.encode()
-        ):
-            return failure(protocol, "Invalid API key", 401, request_id)
+        credential = presented(request, "x-api-key" if protocol == "anthropic" else "bearer")
+        try:
+            caller = await admission.admit(credential)
+        except NotAdmitted as refused:
+            return not_admitted(protocol, refused, request_id)
+        principal = caller.principal
 
         async def begin(model: str, recorded_protocol: str) -> None:
             assert ledger is not None and writer is not None and principal is not None
@@ -348,6 +383,7 @@ def create_app(
                     query=request.scope.get("query_string", b""),
                     alterations=config.alterations,
                     metered=ledger is not None,
+                    payer=caller.payer,
                 )
                 if not native.supports(raw.model, raw.endpoint):
                     # Permanent until configuration changes, so unlike 503 it invites no retry.
@@ -393,7 +429,7 @@ def create_app(
             return failure(
                 protocol, "Invalid or unsupported request; see compatibility docs", 400, request_id
             )
-        command = replace(command, request_id=request_id)
+        command = replace(command, request_id=request_id, payer=caller.payer)
         if service is None:
             return failure(protocol, "Generation backend unavailable", 503, request_id)
         if ledger and principal:
@@ -518,17 +554,14 @@ def create_app(
             refused.headers["Vary"] = LIST_VARY
             return refused
 
-        key = request.headers.get("authorization", "").removeprefix("Bearer ")
-        if family == "anthropic":
-            key = request.headers.get("x-api-key", key)
-        principal = ledger.authenticate(key) if ledger else None
-        if (ledger and principal is None) or (
-            config.api_key is not None
-            and not hmac.compare_digest(key.encode(), config.api_key.encode())
-        ):
-            return refuse("Invalid API key", 401)
-        if principal and not principal.permits("inference"):
-            return refuse("Insufficient inference permission", 403)
+        try:
+            await admission.admit(
+                presented(request, "either" if family == "anthropic" else "bearer")
+            )
+        except NotAdmitted as refused:
+            denied = not_admitted(protocol, refused, request_id)
+            denied.headers["Vary"] = LIST_VARY
+            return denied
         if family == "anthropic" and UNSUPPORTED_LIST_QUERY & request.query_params.keys():
             return refuse("Model list pagination is not supported", 400)
         endpoints = FAMILY_ENDPOINTS[family]
@@ -572,31 +605,32 @@ def create_app(
         def refuse(message: str, status: int, code: str | None = None) -> JSONResponse:
             return failure("openai", message, status, request_id, code)
 
-        key = socket.headers.get("authorization", "").removeprefix("Bearer ")
-        principal = ledger.authenticate(key) if ledger else None
-        if (ledger and principal is None) or (
-            config.api_key is not None
-            and not hmac.compare_digest(key.encode(), config.api_key.encode())
-        ):
-            await socket.send_denial_response(refuse("Invalid API key", 401))
-        elif principal and not principal.permits("inference"):
-            await socket.send_denial_response(refuse("Insufficient inference permission", 403))
-        else:
-            await serve_realtime(
-                socket,
-                realtime,
-                slots,
-                principal,
-                request_id=request_id,
-                ledger=ledger,
-                writer=writer,
-                ledger_backend=config.backend,
-                failure=refuse,
-            )
+        try:
+            caller = await admission.admit(presented(socket))
+        except NotAdmitted as refused:
+            await socket.send_denial_response(not_admitted("openai", refused, request_id))
+            return
+        await serve_realtime(
+            socket,
+            realtime,
+            slots,
+            caller,
+            request_id=request_id,
+            ledger=ledger,
+            writer=writer,
+            ledger_backend=config.backend,
+            failure=refuse,
+        )
 
     @app.post("/v1/systemone", response_model=None)
     async def systemone(request: Request) -> Response:
         # System One clients send Bearer keys and parse this error envelope.
         return await generate(request, "openai", native_only=True)
+
+    if engine_slot and config.engine_routes_prefix:
+        app.mount(config.engine_routes_prefix, engine_slot)
+        if config.engine_routes_fallback:
+            # Declared last: only a path no gateway route answers reaches the engine's app.
+            app.mount("", engine_slot)
 
     return app

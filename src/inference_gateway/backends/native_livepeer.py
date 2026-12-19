@@ -5,7 +5,6 @@ from uuid import UUID
 
 from livepeer_builder import (
     ActorApi,
-    ActorContext,
     EngineError,
     JobFailed,
     JobRequest,
@@ -15,9 +14,10 @@ from livepeer_builder import (
 )
 
 from inference_gateway.adapters.runner_metadata import PROFILES
+from inference_gateway.backends.actors import EngineActors
 from inference_gateway.backends.discovery import NATIVE
+from inference_gateway.backends.job_usage import quantities
 from inference_gateway.backends.native_selection import NativeEligibility
-from inference_gateway.backends.recovery import job_error
 from inference_gateway.config import LivepeerSettings, ModelRoute
 from inference_gateway.core.backend import (
     BackendConflict,
@@ -34,11 +34,7 @@ class LivepeerNativeBackend:
         self.settings = settings
         self.routes = tuple(r for r in settings.routes if r.mode == "native")
         self.eligibility = NativeEligibility(settings.approved_orchestrators)
-        self.actor = ActorContext(
-            actor_id=settings.actor_id,
-            tenant_id=settings.tenant_id,
-            permissions=frozenset({"discover", "jobs.run", "jobs.read", "costs.read"}),
-        )
+        self.actors = EngineActors(settings)
 
     def accepts(self, model: str) -> bool:
         return any(r.name == model for r in self.routes)
@@ -77,15 +73,9 @@ class LivepeerNativeBackend:
             sorted({r.name for r in self.routes if any(self.eligible(r, e) for e in PROFILES)})
         )
 
-    async def report_usage(self, job_id: str, usage: Finished) -> None:
+    async def report_usage(self, request: NativeRequest, job_id: str, usage: Finished) -> None:
         await self.engine.jobs.report_usage(
-            self.actor,
-            UUID(job_id),
-            {
-                "prompt_tokens": usage.input_tokens,
-                "completion_tokens": usage.output_tokens,
-                "cached_prompt_tokens": usage.cached_input_tokens,
-            },
+            self.actors.paying(request.payer), UUID(job_id), quantities(usage)
         )
 
     async def open(self, request: NativeRequest) -> "LivepeerNativeStream":
@@ -119,15 +109,18 @@ class LivepeerNativeBackend:
             ),
             idle_timeout_s=self.settings.idle_timeout_seconds,
         )
+        actor = self.actors.paying(request.payer)
         try:
-            stream = await streaming.stream(self.actor, job)
+            stream = await streaming.stream(actor, job)
         except (OperationConflict, OperationExists):
             raise BackendConflict("Generation operation already dispatched") from None
         except JobFailed as exc:
-            raise job_error(exc.job) from None
-        except EngineError:
+            raise self.actors.job_error(exc.job) from None
+        except EngineError as exc:
             # Raised before any job exists, so nothing ran and nothing was paid.
-            raise BackendUnavailable("Native job could not start") from None
+            raise (
+                self.actors.refusal(exc) or BackendUnavailable("Native job could not start")
+            ) from None
         return LivepeerNativeStream(stream)
 
 
